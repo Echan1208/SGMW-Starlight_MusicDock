@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">音乐底栏控件</string>
+    <string name="service_desc">监听第三方音乐播放，在底部 Dock 栏左下角显示歌名、歌手、封面和进度，并支持方向盘切歌。</string>
+</resources>
