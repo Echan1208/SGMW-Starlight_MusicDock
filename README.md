@@ -35,8 +35,11 @@
 
 ![底部音乐控件 - 网易云音乐](screenshots/dock-netease-music.png)
 
-### App 主界面（权限状态、一键激活 / ADB 引导与音乐应用过滤）
+### App 主界面（激活后：正在播放、运行状态与音乐软件开关）
 ![MusicDock 主界面](screenshots/app-main.png)
+
+### 首次打开（激活向导：一键激活 / 一条命令兜底）
+![MusicDock 激活向导](screenshots/app-setup.png)
 
 ---
 
@@ -99,35 +102,37 @@
 ## 安装与授权
 
 ### 1. 安装 APK
-从本仓库 [Releases 页面](https://github.com/Echan1208/SGMW-Starlight_MusicDock/releases/latest) 下载最新的 `MusicDock-v0.1.0.apk`，拷贝到车机直接安装（或通过 ADB 安装）：
+从本仓库 [Releases 页面](https://github.com/Echan1208/SGMW-Starlight_MusicDock/releases/latest) 下载最新的 `MusicDock-v0.1.1.apk`，拷贝到车机直接安装（或通过 ADB 安装）：
 
 ```bash
-adb install -r MusicDock-v0.1.0.apk
+adb install -r MusicDock-v0.1.1.apk
 ```
 
-### 2. 授予必需权限
+### 2. 激活（只需一次）
 
-> **为什么需要通过 ADB 授权？**
-> 2025 款五菱星光原厂系统精简掉了原生 Android 设置页面（`MANAGE_OVERLAY_PERMISSION`、`ACTION_NOTIFICATION_LISTENER_SETTINGS`、`ACCESSIBILITY_SETTINGS` 均不存在），无法在车机界面里手动点开这几项系统开关；同时原厂固件的 `/system/xbin` 目录权限为 `root:shell (0750)`，未额外 Root 的普通 App 进程无法直接调用系统 `su`。
+打开车机桌面上的 **「音乐底栏控件」**，点 **「一键激活」** 即可，整个过程在车机上完成，不需要电脑，也不需要 Root。激活后重启车机依然有效。
 
-- **方式 A（已 Root 车机一键激活）**：打开车机桌面上的 **「音乐底栏控件」**，点击 **「一键授权激活（车机内免电脑）」** 即可尝试自动完成全部 4 项授权。
-- **方式 B（原厂未 Root 车机 · 4 条 ADB 命令，执行一次永久生效）**：若车机内一键激活提示无权限，App 界面会自动展开以下 4 条命令并支持一键复制。使用电脑终端或手机 **「甲壳虫 ADB」** 连接车机依次执行即可（在甲壳虫 ADB 的 Shell 窗口里执行时，去掉开头的 `adb shell `）：
+> **一键激活的原理**：2025 款五菱星光原厂系统精简掉了悬浮窗、通知使用权、无障碍这几个系统设置页面，没法在车机界面里手动打开。但原厂固件的调试服务（adbd）不校验密钥（`ro.adb.secure=0`）且以 root 运行，只要车机的**无线调试（ADB）已打开**，App 就能通过车机本机的 `127.0.0.1` 连上它，自己完成授权。已 Root 的车机还会自动尝试 `su`。
+
+#### 一键激活不成功时：执行一条命令
+
+如果车机的无线调试没打开，App 会提示原因，并在「一键激活不成功？」卡片里给出下面这**一条**命令（可一键复制，并显示车机的 IP 和端口）。执行完回到 App，状态会自动变绿。
+
+**电脑**（Windows 的 cmd、PowerShell 和 Mac / Linux 终端都能直接粘贴）：
 
 ```bash
-# 1. 授予悬浮窗权限
-adb shell appops set com.sgmwstarlight.musicdock SYSTEM_ALERT_WINDOW allow
-
-# 2. 授予通知监听权限（读取系统播放会话与封面兜底）
-adb shell cmd notification allow_listener com.sgmwstarlight.musicdock/com.sgmwstarlight.musicdock.MediaListener 0
-
-# 3. 授予防掉权守护权限（防止无障碍被其他软件挤掉）
-adb shell pm grant com.sgmwstarlight.musicdock android.permission.WRITE_SECURE_SETTINGS
-
-# 4. 追加启用无障碍服务（保留原车及已有的其他无障碍服务，不覆盖）
-adb shell 'SVC=com.sgmwstarlight.musicdock/com.sgmwstarlight.musicdock.DockOverlayService; OLD=$(settings get secure enabled_accessibility_services | tr -d "\r"); if [ -z "$OLD" ] || [ "$OLD" = "null" ]; then settings put secure enabled_accessibility_services "$SVC"; else case ":$OLD:" in *":$SVC:"*) ;; *) settings put secure enabled_accessibility_services "$OLD:$SVC" ;; esac; fi; settings put secure accessibility_enabled 1'
+adb shell "pm grant com.sgmwstarlight.musicdock android.permission.WRITE_SECURE_SETTINGS; appops set com.sgmwstarlight.musicdock SYSTEM_ALERT_WINDOW allow; cmd notification allow_listener com.sgmwstarlight.musicdock/.MediaListener 0"
 ```
 
-授权完成后，在 App 内点击 **「刷新状态」**，4 项状态变为绿色 **「已授权 / 已启用」**、右上角显示 **「运行中」** 即激活成功。
+**手机「甲壳虫 ADB」等软件的终端 / Shell 窗口**（已经在 adb shell 里，不要带 `adb shell` 和引号）：
+
+```bash
+pm grant com.sgmwstarlight.musicdock android.permission.WRITE_SECURE_SETTINGS; appops set com.sgmwstarlight.musicdock SYSTEM_ALERT_WINDOW allow; cmd notification allow_listener com.sgmwstarlight.musicdock/.MediaListener 0
+```
+
+无障碍服务不需要手动开启：App 拿到 `WRITE_SECURE_SETTINGS` 后会自动把自己**追加**到无障碍列表（保留原车和其他 App 已有的服务，不覆盖）。
+
+激活成功后，右上角显示 **「运行中」**，「运行状态」显示 **「权限 4/4 正常」**。
 
 ### 3. 日志排查（可选）
 

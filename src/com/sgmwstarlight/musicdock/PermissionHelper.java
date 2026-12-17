@@ -1,34 +1,43 @@
 package com.sgmwstarlight.musicdock;
 
 import android.Manifest;
+import android.app.NotificationManager;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.os.Build;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.util.Log;
 
 import java.io.BufferedReader;
-import java.io.File;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Checks the 4 required permissions, runs one-click activation via system su (mode A),
- * and formats the 4 fallback ADB commands when su is unavailable.
+ * Checks the required permissions and grants them.
+ *
+ * One-click activation tries, in order: the head unit's own adbd over loopback (works on any unit with
+ * wireless ADB on, no root or computer needed), then su (rooted units). If both fail it explains why and
+ * offers one manual command. Only overlay, notification listener and WRITE_SECURE_SETTINGS need a shell:
+ * with WRITE_SECURE_SETTINGS the app enables its own accessibility service ({@link #ensureAccessibility}).
  */
 public final class PermissionHelper {
     public static final String PKG = "com.sgmwstarlight.musicdock";
     public static final String ACCESSIBILITY_SERVICE = PKG + "/" + PKG + ".DockOverlayService";
     public static final String NOTIFICATION_LISTENER = PKG + "/" + PKG + ".MediaListener";
 
-    private static final String[] SU_PATHS = {
-            "/system/xbin/su",
-            "/system/bin/su",
-            "/sbin/su",
-            "/vendor/bin/su"
-    };
+    /** Grant order matters: WRITE_SECURE_SETTINGS first, so MediaListener can enable the a11y service as soon as it binds. */
+    private static final String GRANT_CMDS =
+            "pm grant " + PKG + " android.permission.WRITE_SECURE_SETTINGS; "
+                    + "appops set " + PKG + " SYSTEM_ALERT_WINDOW allow; "
+                    + "cmd notification allow_listener " + PKG + "/.MediaListener 0";
 
     private PermissionHelper() {
     }
@@ -52,18 +61,38 @@ public final class PermissionHelper {
         }
 
         public boolean allGranted() {
-            return overlay && notificationListener && accessibility && writeSecureSettings;
+            return allCoreGranted() && writeSecureSettings;
         }
+
+        public int grantedCount() {
+            return (overlay ? 1 : 0) + (notificationListener ? 1 : 0)
+                    + (accessibility ? 1 : 0) + (writeSecureSettings ? 1 : 0);
+        }
+    }
+
+    /** Why one-click activation could not finish, in terms the UI can explain. */
+    public enum Failure {
+        NONE,
+        /** No adbd on loopback and no usable su: wireless ADB is off on this unit. */
+        ADB_OFF,
+        /** adbd answered but asked for a key (ro.adb.secure=1). */
+        ADB_NEEDS_AUTH,
+        /** Commands ran but some permission still isn't granted. */
+        PARTIAL
     }
 
     public static final class ActivationResult {
         public final boolean success;
-        public final String message;
+        public final Failure failure;
+        public final String via;
+        public final String detail;
         public final Status status;
 
-        public ActivationResult(boolean success, String message, Status status) {
+        ActivationResult(boolean success, Failure failure, String via, String detail, Status status) {
             this.success = success;
-            this.message = message;
+            this.failure = failure;
+            this.via = via;
+            this.detail = detail;
             this.status = status;
         }
     }
@@ -82,9 +111,16 @@ public final class PermissionHelper {
     }
 
     public static boolean hasNotificationListener(Context context) {
+        ComponentName cn = new ComponentName(context, MediaListener.class);
+        if (Build.VERSION.SDK_INT >= 27) {
+            NotificationManager nm = context.getSystemService(NotificationManager.class);
+            if (nm != null) {
+                // The Settings.Secure mirror lags behind on Android 13; ask the service directly.
+                return nm.isNotificationListenerAccessGranted(cn);
+            }
+        }
         String enabled = Settings.Secure.getString(
                 context.getContentResolver(), "enabled_notification_listeners");
-        ComponentName cn = new ComponentName(context, MediaListener.class);
         return containsComponent(enabled, cn);
     }
 
@@ -120,120 +156,152 @@ public final class PermissionHelper {
     }
 
     /**
-     * Attempts one-click activation on the head unit using system su (appending, never overwriting,
-     * enabled_accessibility_services). Must be called from a background thread.
+     * Appends (never overwrites) DockOverlayService to enabled_accessibility_services using
+     * WRITE_SECURE_SETTINGS. Returns true if it is enabled afterwards.
      */
-    public static ActivationResult activateViaRoot(Context context) {
-        String suBin = findSuBinary();
-        String script = buildRootScript();
-        StringBuilder output = new StringBuilder();
-        int exitCode = -1;
+    public static boolean ensureAccessibility(Context context) {
+        if (hasAccessibilityService(context)) {
+            return true;
+        }
+        if (!hasWriteSecureSettings(context)) {
+            return false;
+        }
+        ComponentName service = new ComponentName(context, DockOverlayService.class);
+        String enabled = Settings.Secure.getString(
+                context.getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES);
+        try {
+            if (!containsComponent(enabled, service)) {
+                String updated = TextUtils.isEmpty(enabled) || "null".equals(enabled)
+                        ? service.flattenToString() : enabled + ":" + service.flattenToString();
+                Settings.Secure.putString(context.getContentResolver(),
+                        Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, updated);
+            }
+            Settings.Secure.putInt(context.getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+            Log.i(DockOverlayService.TAG, "accessibility service enabled (was: " + enabled + ")");
+        } catch (SecurityException e) {
+            Log.w(DockOverlayService.TAG, "cannot enable accessibility service: " + e);
+            return false;
+        }
+        return hasAccessibilityService(context);
+    }
+
+    /** One-click activation. Must be called from a background thread. */
+    public static ActivationResult activate(Context context) {
+        // 1. The unit's own adbd over loopback.
+        LocalAdb.Result adb = LocalAdb.run(GRANT_CMDS, 15);
+        boolean adbAuth = adb.outcome == LocalAdb.Outcome.NEEDS_AUTH;
+        Log.i(DockOverlayService.TAG, "local adb activation: " + adb.outcome + " port=" + adb.port
+                + " rc=" + adb.code + " " + adb.out);
+        String via = null;
+        String detail = adb.out;
+        if (adb.outcome == LocalAdb.Outcome.OK) {
+            via = "本机 ADB（端口 " + adb.port + "）";
+        } else {
+            // 2. su, for rooted units.
+            String su = runSu(GRANT_CMDS);
+            if (su != null) {
+                via = "root";
+                detail = su;
+            }
+        }
+
+        if (via == null) {
+            return new ActivationResult(false, adbAuth ? Failure.ADB_NEEDS_AUTH : Failure.ADB_OFF,
+                    null, detail, check(context));
+        }
+
+        Status after = waitForGrants(context);
+        if (after.allGranted()) {
+            return new ActivationResult(true, Failure.NONE, via, detail, after);
+        }
+        return new ActivationResult(false, Failure.PARTIAL, via, detail, after);
+    }
+
+    /** Polls for up to ~3 s while the system binds the listener, then enables the a11y service. */
+    private static Status waitForGrants(Context context) {
+        Status s = check(context);
+        for (int i = 0; i < 15 && !s.allGranted(); i++) {
+            if (s.writeSecureSettings) {
+                ensureAccessibility(context);
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+            s = check(context);
+        }
+        return s;
+    }
+
+    /** Runs {@code script} through su; returns its output, or null if su is unusable or failed. */
+    private static String runSu(String script) {
         Process process = null;
         try {
-            ProcessBuilder pb = new ProcessBuilder(suBin);
-            pb.redirectErrorStream(true);
-            process = pb.start();
+            process = new ProcessBuilder("su").redirectErrorStream(true).start();
             try (OutputStream os = process.getOutputStream()) {
-                os.write(script.getBytes(StandardCharsets.UTF_8));
-                os.flush();
+                os.write((script + "\nexit\n").getBytes(StandardCharsets.UTF_8));
             }
+            StringBuilder out = new StringBuilder();
             try (BufferedReader br = new BufferedReader(
                     new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
                 String line;
                 while ((line = br.readLine()) != null) {
-                    if (output.length() > 0) {
-                        output.append('\n');
-                    }
-                    output.append(line);
+                    out.append(line).append('\n');
                 }
             }
-            if (process.waitFor(10, TimeUnit.SECONDS)) {
-                exitCode = process.exitValue();
-            } else {
-                process.destroyForcibly();
-                return new ActivationResult(false, "一键授权超时，请改用下方 ADB 命令手动授权。", check(context));
+            if (!process.waitFor(10, TimeUnit.SECONDS) || process.exitValue() != 0) {
+                return null;
             }
+            return out.toString().trim();
         } catch (Exception e) {
-            return new ActivationResult(false,
-                    "当前车机无法在应用内调用 root 权限（" + e.getMessage() + "），请使用下方 4 条 ADB 命令授权。",
-                    check(context));
+            return null;
         } finally {
             if (process != null) {
                 process.destroy();
             }
         }
+    }
 
-        // Give system services a short moment to apply settings.
+    /** One command for a computer: works unchanged in macOS/Linux terminals, Windows cmd and PowerShell. */
+    public static String computerCommand() {
+        return "adb shell \"" + GRANT_CMDS + "\"";
+    }
+
+    /** The same command for a phone ADB app's shell window (甲壳虫 ADB etc.), which is already inside adb shell. */
+    public static String phoneShellCommand() {
+        return GRANT_CMDS;
+    }
+
+    /** The head unit's Wi-Fi IPv4 address, or "" if none. */
+    public static String wifiIp() {
         try {
-            Thread.sleep(400);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-        }
-
-        Status after = check(context);
-        if (after.allGranted()) {
-            return new ActivationResult(true, "全部 4 项权限已一键激活，播放任意第三方音乐即可生效！", after);
-        }
-        String detail = output.toString().trim();
-        String reason = exitCode != 0
-                ? "root 授权未通过（退出码 " + exitCode + (detail.isEmpty() ? "" : "：" + detail) + "）"
-                : "部分权限尚未生效" + (detail.isEmpty() ? "" : "（" + detail + "）");
-        return new ActivationResult(false, reason + "，请使用下方 4 条 ADB 命令手动授权。", after);
-    }
-
-    private static String findSuBinary() {
-        for (String path : SU_PATHS) {
-            File f = new File(path);
-            if (f.exists() && f.canExecute()) {
-                return path;
+            for (NetworkInterface nif : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!nif.isUp() || nif.isLoopback()) {
+                    continue;
+                }
+                String name = nif.getName();
+                if (!name.startsWith("wlan") && !name.startsWith("ap") && !name.startsWith("swlan")) {
+                    continue;
+                }
+                for (InetAddress a : Collections.list(nif.getInetAddresses())) {
+                    if (a instanceof Inet4Address) {
+                        return a.getHostAddress();
+                    }
+                }
             }
+        } catch (Exception ignored) {
         }
-        return "su";
+        return "";
     }
 
-    private static String buildRootScript() {
-        return "appops set " + PKG + " SYSTEM_ALERT_WINDOW allow\n"
-                + "cmd notification allow_listener " + NOTIFICATION_LISTENER + " 0\n"
-                + "pm grant " + PKG + " android.permission.WRITE_SECURE_SETTINGS\n"
-                + "SVC='" + ACCESSIBILITY_SERVICE + "'\n"
-                + "OLD=$(settings get secure enabled_accessibility_services | tr -d '\\r')\n"
-                + "if [ -z \"$OLD\" ] || [ \"$OLD\" = \"null\" ]; then\n"
-                + "  settings put secure enabled_accessibility_services \"$SVC\"\n"
-                + "else\n"
-                + "  case \":$OLD:\" in\n"
-                + "    *\":$SVC:\"*) ;;\n"
-                + "    *) settings put secure enabled_accessibility_services \"$OLD:$SVC\" ;;\n"
-                + "  esac\n"
-                + "fi\n"
-                + "settings put secure accessibility_enabled 1\n"
-                + "exit\n";
-    }
-
-    /** Returns the 4 standalone ADB commands for fallback manual authorization. */
-    public static String[] getAdbCommands() {
-        return new String[]{
-                "adb shell appops set " + PKG + " SYSTEM_ALERT_WINDOW allow",
-                "adb shell cmd notification allow_listener " + NOTIFICATION_LISTENER + " 0",
-                "adb shell pm grant " + PKG + " android.permission.WRITE_SECURE_SETTINGS",
-                "adb shell 'SVC=" + ACCESSIBILITY_SERVICE
-                        + "; OLD=$(settings get secure enabled_accessibility_services | tr -d \"\\r\"); "
-                        + "if [ -z \"$OLD\" ] || [ \"$OLD\" = \"null\" ]; then "
-                        + "settings put secure enabled_accessibility_services \"$SVC\"; "
-                        + "else case \":$OLD:\" in *\":$SVC:\"*) ;; *) "
-                        + "settings put secure enabled_accessibility_services \"$OLD:$SVC\" ;; esac; fi; "
-                        + "settings put secure accessibility_enabled 1'"
-        };
-    }
-
-    public static String getAdbCommandsBlock() {
-        String[] cmds = getAdbCommands();
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < cmds.length; i++) {
-            if (i > 0) {
-                sb.append("\n\n");
-            }
-            sb.append(cmds[i]);
+    /** The adb TCP port this unit is configured for, or "" if wireless ADB isn't configured. */
+    public static String adbPort() {
+        String p = LocalAdb.sysProp("service.adb.tcp.port");
+        if (TextUtils.isEmpty(p) || "0".equals(p) || "-1".equals(p)) {
+            p = LocalAdb.sysProp("persist.adb.tcp.port");
         }
-        return sb.toString();
+        return TextUtils.isEmpty(p) || "0".equals(p) || "-1".equals(p) ? "" : p;
     }
 }

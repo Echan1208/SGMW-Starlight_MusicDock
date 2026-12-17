@@ -107,15 +107,11 @@ public class MediaListener extends NotificationListenerService {
             handler.postDelayed(ensureEnabled, REENABLE_WINDOW_MS - (now - recentReenables.peekFirst()));
             return;
         }
-        String updated = enabled == null || enabled.isEmpty()
-                ? service.flattenToString() : enabled + ":" + service.flattenToString();
-        try {
-            Settings.Secure.putString(getContentResolver(), Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, updated);
-            Settings.Secure.putInt(getContentResolver(), Settings.Secure.ACCESSIBILITY_ENABLED, 1);
+        if (PermissionHelper.ensureAccessibility(this)) {
             recentReenables.addLast(now);
-            Log.i(TAG, "accessibility service was removed from enabled list (now: " + enabled + "), re-enabled it");
-        } catch (SecurityException e) {
-            Log.w(TAG, "accessibility service was removed and WRITE_SECURE_SETTINGS isn't granted");
+            Log.i(TAG, "accessibility service was missing from enabled list (was: " + enabled + "), enabled it");
+        } else if (!PermissionHelper.hasWriteSecureSettings(this)) {
+            Log.w(TAG, "accessibility service is off and WRITE_SECURE_SETTINGS isn't granted");
         }
     }
 
