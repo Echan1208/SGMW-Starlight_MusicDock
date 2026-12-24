@@ -23,8 +23,8 @@ import java.util.concurrent.TimeUnit;
 /**
  * Checks the required permissions and grants them.
  *
- * One-click activation tries, in order: the head unit's own adbd over loopback (works on any unit with
- * wireless ADB on, no root or computer needed), then su (rooted units). If both fail it explains why and
+ * Activation tries, in order: the head unit's own adbd ({@link LocalAdb}, which opens a local channel to
+ * it if wireless ADB is off; no root or computer needed), then su (rooted units). If both fail it explains why and
  * offers one manual command. Only overlay, notification listener and WRITE_SECURE_SETTINGS need a shell:
  * with WRITE_SECURE_SETTINGS the app enables its own accessibility service ({@link #ensureAccessibility}).
  */
@@ -73,7 +73,7 @@ public final class PermissionHelper {
     /** Why one-click activation could not finish, in terms the UI can explain. */
     public enum Failure {
         NONE,
-        /** No adbd on loopback and no usable su: wireless ADB is off on this unit. */
+        /** adbd is off and the system did not let the app open it (or it never answered), and no usable su. */
         ADB_OFF,
         /** adbd answered but asked for a key (ro.adb.secure=1). */
         ADB_NEEDS_AUTH,
@@ -187,15 +187,15 @@ public final class PermissionHelper {
 
     /** One-click activation. Must be called from a background thread. */
     public static ActivationResult activate(Context context) {
-        // 1. The unit's own adbd over loopback.
+        // 1. The unit's own adbd.
         LocalAdb.Result adb = LocalAdb.run(GRANT_CMDS, 15);
         boolean adbAuth = adb.outcome == LocalAdb.Outcome.NEEDS_AUTH;
-        Log.i(DockOverlayService.TAG, "local adb activation: " + adb.outcome + " port=" + adb.port
+        Log.i(DockOverlayService.TAG, "local adb activation: " + adb.outcome + " via=" + adb.via
                 + " rc=" + adb.code + " " + adb.out);
         String via = null;
         String detail = adb.out;
         if (adb.outcome == LocalAdb.Outcome.OK) {
-            via = "本机 ADB（端口 " + adb.port + "）";
+            via = "车机调试服务";
         } else {
             // 2. su, for rooted units.
             String su = runSu(GRANT_CMDS);

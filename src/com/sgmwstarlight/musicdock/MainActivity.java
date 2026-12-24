@@ -110,6 +110,8 @@ public class MainActivity extends Activity {
     private TextView manualHint;
     private boolean manualForPhone;
     private boolean activating;
+    /** Activation starts by itself the first time the app is opened; after a failure it is up to the user. */
+    private static boolean autoTried;
 
     // Dashboard view
     private ImageView npBackdrop;
@@ -189,6 +191,7 @@ public class MainActivity extends Activity {
         getWindow().setNavigationBarColor(C_BG);
         sessionManager = getSystemService(MediaSessionManager.class);
         setContentView(buildRoot());
+        bg.execute(LocalAdb::stopListening); // in case the app was killed during an activation
     }
 
     @Override
@@ -197,6 +200,10 @@ public class MainActivity extends Activity {
         registerReceiver(statusReceiver, new IntentFilter(DockOverlayService.ACTION_STATUS_CHANGED));
         refreshStatus();
         loadAppList();
+        if (Boolean.FALSE.equals(shownActivated) && !autoTried && AppFilter.isOverlayEnabled(this)) {
+            autoTried = true;
+            runActivation();
+        }
         handler.removeCallbacks(setupPoll);
         handler.postDelayed(setupPoll, SETUP_POLL_MS);
     }
@@ -348,7 +355,7 @@ public class MainActivity extends Activity {
         LinearLayout card = card();
 
         card.addView(text("首次使用，需要激活一次", 22, C_TEXT, true));
-        TextView intro = text("激活后会一直有效，车机重启也不用重新操作。整个过程在车机上完成，不需要电脑。",
+        TextView intro = text("App 会自动激活，几秒钟完成，不需要电脑。激活后一直有效，车机重启也不用重新操作。",
                 16, C_SUB, false);
         intro.setPadding(0, dp(8), 0, dp(18));
         intro.setLineSpacing(dp(4), 1f);
@@ -539,9 +546,9 @@ public class MainActivity extends Activity {
     private void showFailure(PermissionHelper.ActivationResult r) {
         switch (r.failure) {
             case ADB_OFF:
-                failureTitle.setText("这台车机的无线调试（ADB）没有打开");
-                failureText.setText("一键激活要借助车机自带的调试服务。请先打开车机的无线调试，"
-                        + "再回来点「一键激活」；或者用电脑连车机，执行下方的一条命令。");
+                failureTitle.setText("没能连上车机的调试服务");
+                failureText.setText("激活要借助车机自带的调试服务，它没有打开，系统也没让 App 自动打开。"
+                        + "可以再点一次「一键激活」；还不行的话，请先打开车机的无线调试（ADB）再试，或用电脑、手机执行下方的一条命令。");
                 break;
             case ADB_NEEDS_AUTH:
                 failureTitle.setText("车机的调试服务要求先授权");
